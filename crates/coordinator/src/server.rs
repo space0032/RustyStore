@@ -185,8 +185,10 @@ async fn spawn_ops_server(
     }
 
     let policy = Arc::new(OpsPolicy::from_env().map_err(|e| e.to_string())?);
-    let authorizer =
-        Arc::new(OpsAuthorizer::from_env(Arc::clone(&policy)).map_err(|e| e.to_string())?);
+    let authorizer = Arc::new(
+        OpsAuthorizer::from_env_with_store(Arc::clone(&policy), Some(Arc::clone(&store)))
+            .map_err(|e| e.to_string())?,
+    );
     let allowed_client_cert_digests = parse_allowed_cert_digests()?;
     if allowed_client_cert_digests.is_empty() {
         return Err(

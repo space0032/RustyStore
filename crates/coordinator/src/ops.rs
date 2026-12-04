@@ -26,81 +26,10 @@ use uuid::Uuid;
 
 /// Permit signing algorithm accepted by Phase 47.
 pub const PERMIT_ALG_HMAC_SHA256: &str = "hmac-sha256";
-/// Default autonomy level until policy file/config is expanded.
-pub const DEFAULT_AUTONOMY_LEVEL: &str = "level1_observe_recommend";
 
-#[derive(Clone, Debug)]
-pub struct OpsPolicy {
-    pub digest_hex: String,
-    pub autonomy_level: String,
-    pub allowed_commands: Vec<String>,
-}
-
-impl OpsPolicy {
-    /// Load policy from a read-only JSON file when configured. The digest is the
-    /// SHA-256 of the canonicalized policy bytes actually loaded.
-    pub fn from_env() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let autonomy_level = std::env::var("OPS_AUTONOMY_LEVEL")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| DEFAULT_AUTONOMY_LEVEL.to_string());
-
-        let (digest_hex, allowed_commands) = if let Ok(path) = std::env::var("OPS_POLICY_PATH") {
-            let path = path.trim().to_string();
-            if path.is_empty() {
-                (
-                    Self::digest_bytes(b"default-level1"),
-                    vec!["nop".to_string()],
-                )
-            } else {
-                let bytes = std::fs::read(&path)?;
-                let digest_hex = Self::digest_bytes(&bytes);
-                // Minimal parse: look for "allowed_commands":[...] strings.
-                // Full schema validation lands with the ops service; this keeps
-                // coordinator independent and fail-closed on unknown format.
-                let allowed =
-                    parse_allowed_commands(&bytes).unwrap_or_else(|| vec!["nop".to_string()]);
-                (digest_hex, allowed)
-            }
-        } else {
-            (
-                Self::digest_bytes(b"default-level1"),
-                vec!["nop".to_string()],
-            )
-        };
-
-        Ok(Self {
-            digest_hex,
-            autonomy_level,
-            allowed_commands,
-        })
-    }
-
-    pub fn digest_bytes(bytes: &[u8]) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        hex::encode(hasher.finalize())
-    }
-
-    pub fn allows(&self, command: &str) -> bool {
-        self.allowed_commands.iter().any(|c| c == command)
-    }
-}
-
-fn parse_allowed_commands(bytes: &[u8]) -> Option<Vec<String>> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let cmds = value.get("allowed_commands")?.as_array()?;
-    let mut out = Vec::new();
-    for cmd in cmds {
-        if let Some(s) = cmd.as_str() {
-            if !s.trim().is_empty() {
-                out.push(s.trim().to_string());
-            }
-        }
-    }
-    Some(out)
-}
+// The policy artifact is shared with the future ops service so both sides derive
+// the same canonical digest. See `common::ops_policy` for the validation rules.
+pub use common::ops_policy::{DEFAULT_AUTONOMY_LEVEL, OpsPolicy};
 
 #[derive(Clone)]
 pub struct OpsAuthorizer {
@@ -411,7 +340,7 @@ impl OpsGrpcService {
         }
         let digests = certs
             .iter()
-            .map(|cert| OpsPolicy::digest_bytes(cert.get_ref()));
+            .map(|cert| common::ops_policy::sha256_hex(cert.get_ref()));
         if !cert_digests_allowed(digests, &self.allowed_client_cert_digests) {
             observability::events::ops_permit_rejected("unknown", "unauthorized_peer_cert");
             return Err(Status::permission_denied(
@@ -536,11 +465,7 @@ mod tests {
     use super::*;
 
     fn test_authorizer() -> OpsAuthorizer {
-        let policy = Arc::new(OpsPolicy {
-            digest_hex: OpsPolicy::digest_bytes(b"default-level1"),
-            autonomy_level: DEFAULT_AUTONOMY_LEVEL.to_string(),
-            allowed_commands: vec!["nop".to_string()],
-        });
+        let policy = Arc::new(OpsPolicy::default_level1());
         let mut auth = OpsAuthorizer::from_env(policy).unwrap();
         auth.signing_secret = Arc::new(b"test-secret".to_vec());
         auth
