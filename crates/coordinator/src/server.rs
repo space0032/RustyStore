@@ -104,10 +104,18 @@ impl CoordinatorServer {
         let svc = coordinator.service();
         let cluster_svc = svc.clone();
 
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut data_shutdown_rx = shutdown_rx.clone();
+        let ops_shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            shutdown.await;
+            let _ = shutdown_tx.send(true);
+        });
+
         // Ops control plane (Phase 47): separate listener + dedicated mTLS identity.
         // This keeps the trust boundary independent from the data-plane gRPC
         // server. When OPS_GRPC_ADDR is not set, the ops service is not exposed.
-        let ops_handle = spawn_ops_server(ops_store).await?;
+        let ops_handle = spawn_ops_server(ops_store, ops_shutdown_rx).await?;
 
         let mut builder = tonic::transport::Server::builder();
         if let Some(tls) = common::tls::server_config_from_env()? {
@@ -118,12 +126,15 @@ impl CoordinatorServer {
             .add_service(NodeServiceServer::new(svc))
             .serve_with_incoming_shutdown(
                 tokio_stream::wrappers::TcpListenerStream::new(listener),
-                shutdown,
+                async move {
+                    if !*data_shutdown_rx.borrow() {
+                        let _ = data_shutdown_rx.changed().await;
+                    }
+                },
             )
             .await;
 
         if let Some(handle) = ops_handle {
-            handle.abort();
             match handle.await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => tracing::warn!("ops gRPC server exited: {e}"),
@@ -141,6 +152,7 @@ impl CoordinatorServer {
 }
 async fn spawn_ops_server(
     store: Arc<MetadataStore>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<
     Option<tokio::task::JoinHandle<Result<(), tonic::transport::Error>>>,
     Box<dyn std::error::Error>,
@@ -175,7 +187,15 @@ async fn spawn_ops_server(
     let policy = Arc::new(OpsPolicy::from_env().map_err(|e| e.to_string())?);
     let authorizer =
         Arc::new(OpsAuthorizer::from_env(Arc::clone(&policy)).map_err(|e| e.to_string())?);
-    let svc = OpsGrpcService::new(store, authorizer);
+    let allowed_client_cert_digests = parse_allowed_cert_digests()?;
+    if allowed_client_cert_digests.is_empty() {
+        return Err(
+            "OPS_GRPC_ALLOWED_CLIENT_CERT_SHA256 is required when OPS_GRPC_ADDR is set; refusing to expose ops service without identity pinning"
+                .into(),
+        );
+    }
+    let svc =
+        OpsGrpcService::with_allowed_client_certs(store, authorizer, allowed_client_cert_digests);
 
     tracing::info!(
         "ops control-plane listening on {addr} (autonomy={}, policy_digest={})",
@@ -187,8 +207,34 @@ async fn spawn_ops_server(
         tonic::transport::Server::builder()
             .tls_config(tls)?
             .add_service(svc.into_server())
-            .serve(addr)
+            .serve_with_shutdown(addr, async move {
+                if !*shutdown_rx.borrow() {
+                    let _ = shutdown_rx.changed().await;
+                }
+            })
             .await
     });
     Ok(Some(handle))
+}
+
+fn parse_allowed_cert_digests()
+-> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>> {
+    let raw = std::env::var("OPS_GRPC_ALLOWED_CLIENT_CERT_SHA256")
+        .ok()
+        .unwrap_or_default();
+    let mut out = std::collections::HashSet::new();
+    for item in raw.split([',', ';', ' ', '\n', '\t']) {
+        let digest = item.trim().to_ascii_lowercase();
+        if digest.is_empty() {
+            continue;
+        }
+        if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "invalid OPS_GRPC_ALLOWED_CLIENT_CERT_SHA256 entry '{digest}': expected sha256 hex"
+            )
+            .into());
+        }
+        out.insert(digest);
+    }
+    Ok(out)
 }

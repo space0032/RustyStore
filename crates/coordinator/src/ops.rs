@@ -18,7 +18,7 @@ use proto::storage::{
     GetObservationSnapshotResponse, OpsNopCommand, OpsPermit, execute_ops_command_request,
 };
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tonic::{Request, Response, Status};
@@ -324,15 +324,55 @@ pub fn ops_command_name(req: &ExecuteOpsCommandRequest) -> Result<(&'static str,
 pub struct OpsGrpcService {
     store: Arc<metadata::MetadataStore>,
     authorizer: Arc<OpsAuthorizer>,
+    allowed_client_cert_digests: Arc<HashSet<String>>,
 }
 
 impl OpsGrpcService {
     pub fn new(store: Arc<metadata::MetadataStore>, authorizer: Arc<OpsAuthorizer>) -> Self {
-        Self { store, authorizer }
+        Self::with_allowed_client_certs(store, authorizer, HashSet::new())
+    }
+
+    pub fn with_allowed_client_certs(
+        store: Arc<metadata::MetadataStore>,
+        authorizer: Arc<OpsAuthorizer>,
+        allowed_client_cert_digests: HashSet<String>,
+    ) -> Self {
+        Self {
+            store,
+            authorizer,
+            allowed_client_cert_digests: Arc::new(allowed_client_cert_digests),
+        }
     }
 
     pub fn into_server(self) -> proto::storage::ops_service_server::OpsServiceServer<Self> {
         proto::storage::ops_service_server::OpsServiceServer::new(self)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn authorize_peer<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        if self.allowed_client_cert_digests.is_empty() {
+            return Err(Status::failed_precondition(
+                "OPS_GRPC_ALLOWED_CLIENT_CERT_SHA256 is not configured; ops requests are denied",
+            ));
+        }
+        let certs = request.peer_certs().ok_or_else(|| {
+            Status::permission_denied("missing client certificate; ops mTLS identity required")
+        })?;
+        if certs.is_empty() {
+            return Err(Status::permission_denied(
+                "missing client certificate; ops mTLS identity required",
+            ));
+        }
+        let allowed = certs.iter().any(|cert| {
+            let digest = OpsPolicy::digest_bytes(cert.get_ref());
+            self.allowed_client_cert_digests.contains(&digest)
+        });
+        if !allowed {
+            return Err(Status::permission_denied(
+                "client certificate is not authorized for ops control plane",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -340,8 +380,9 @@ impl OpsGrpcService {
 impl proto::storage::ops_service_server::OpsService for OpsGrpcService {
     async fn get_observation_snapshot(
         &self,
-        _request: Request<GetObservationSnapshotRequest>,
+        request: Request<GetObservationSnapshotRequest>,
     ) -> Result<Response<GetObservationSnapshotResponse>, Status> {
+        self.authorize_peer(&request)?;
         let nodes = self
             .store
             .all_nodes()
@@ -402,6 +443,7 @@ impl proto::storage::ops_service_server::OpsService for OpsGrpcService {
         &self,
         request: Request<ExecuteOpsCommandRequest>,
     ) -> Result<Response<ExecuteOpsCommandResponse>, Status> {
+        self.authorize_peer(&request)?;
         let req = request.into_inner();
         let permit = req
             .permit
