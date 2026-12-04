@@ -26,6 +26,10 @@ pub mod events {
     pub const RECOVERY_FAILED: &str = "recovery_failed";
     /// A coordinator orphan-GC pass completed (successfully or with deletions).
     pub const GC_COMPLETED: &str = "gc_completed";
+    /// An ops permit or command was rejected by the trust boundary.
+    pub const OPS_PERMIT_REJECTED: &str = "ops_permit_rejected";
+    /// An ops command was accepted and executed by the trust boundary.
+    pub const OPS_COMMAND_EXECUTED: &str = "ops_command_executed";
 
     /// Emit an authentication failure with a stable reason code.
     pub fn auth_failure(reason: &str, path: &str) {
@@ -61,6 +65,28 @@ pub mod events {
             bytes_deleted = bytes_deleted,
             stale_uploads = stale_uploads,
             "orphan GC pass completed"
+        );
+    }
+
+    /// Emit an ops trust-boundary rejection. `reason` must be stable and
+    /// low-cardinality; do not include secrets or raw permit signatures.
+    pub fn ops_permit_rejected(command: &str, reason: &str) {
+        tracing::warn!(
+            event_code = OPS_PERMIT_REJECTED,
+            command = command,
+            reason = reason,
+            "ops command rejected"
+        );
+    }
+
+    /// Emit an accepted ops command. This is an audit signal; command names are
+    /// allowlisted and low-cardinality.
+    pub fn ops_command_executed(command: &str, permit_id: &str) {
+        tracing::info!(
+            event_code = OPS_COMMAND_EXECUTED,
+            command = command,
+            permit_id = permit_id,
+            "ops command executed"
         );
     }
 }
@@ -298,8 +324,10 @@ mod tests {
             events::UPLOAD_FAILED,
             events::RECOVERY_FAILED,
             events::GC_COMPLETED,
+            events::OPS_PERMIT_REJECTED,
+            events::OPS_COMMAND_EXECUTED,
         ];
-        assert_eq!(codes.len(), 4);
+        assert_eq!(codes.len(), 6);
         let mut unique = std::collections::BTreeSet::new();
         for code in codes {
             assert!(unique.insert(code), "duplicate event code {code}");

@@ -362,9 +362,11 @@ impl OpsGrpcService {
             ));
         }
         let certs = request.peer_certs().ok_or_else(|| {
+            observability::events::ops_permit_rejected("unknown", "missing_peer_cert");
             Status::permission_denied("missing client certificate; ops mTLS identity required")
         })?;
         if certs.is_empty() {
+            observability::events::ops_permit_rejected("unknown", "empty_peer_cert");
             return Err(Status::permission_denied(
                 "missing client certificate; ops mTLS identity required",
             ));
@@ -373,6 +375,7 @@ impl OpsGrpcService {
             .iter()
             .map(|cert| OpsPolicy::digest_bytes(cert.get_ref()));
         if !cert_digests_allowed(digests, &self.allowed_client_cert_digests) {
+            observability::events::ops_permit_rejected("unknown", "unauthorized_peer_cert");
             return Err(Status::permission_denied(
                 "client certificate is not authorized for ops control plane",
             ));
@@ -454,10 +457,21 @@ impl proto::storage::ops_service_server::OpsService for OpsGrpcService {
             .permit
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing permit"))?;
-        let (command_name, canonical_cmd) = ops_command_name(&req)?;
+        let (command_name, canonical_cmd) = match ops_command_name(&req) {
+            Ok(v) => v,
+            Err(e) => {
+                observability::events::ops_permit_rejected("unknown", "invalid_command");
+                return Err(e);
+            }
+        };
         let digest = command_digest(command_name, &canonical_cmd);
-        self.authorizer
-            .verify_and_consume(permit, command_name, &digest, now_epoch_ms())?;
+        if let Err(e) =
+            self.authorizer
+                .verify_and_consume(permit, command_name, &digest, now_epoch_ms())
+        {
+            observability::events::ops_permit_rejected(command_name, "permit_rejected");
+            return Err(e);
+        }
 
         let detail = match req.command {
             Some(execute_ops_command_request::Command::Nop(_)) => {
@@ -466,6 +480,7 @@ impl proto::storage::ops_service_server::OpsService for OpsGrpcService {
             None => return Err(Status::invalid_argument("missing ops command")),
         };
 
+        observability::events::ops_command_executed(command_name, &permit.permit_id);
         Ok(Response::new(ExecuteOpsCommandResponse {
             accepted: true,
             executed: true,
