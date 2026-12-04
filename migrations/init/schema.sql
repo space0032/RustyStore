@@ -140,3 +140,15 @@ CREATE TABLE IF NOT EXISTS rate_limit_buckets (
 
 CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_updated
   ON rate_limit_buckets(updated_at);
+
+-- Coordinator-enforced one-time ops permit nonces (Phase 47 trust boundary).
+-- This is coordinator control-plane enforcement state, not agent-owned ops
+-- state in migrations/ops. The coordinator rejects replayed permit IDs.
+CREATE TABLE IF NOT EXISTS ops_permit_nonces (
+  permit_id   UUID PRIMARY KEY,
+  expires_at  TIMESTAMPTZ NOT NULL,
+  consumed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ops_permit_nonces_expires
+  ON ops_permit_nonces(expires_at);

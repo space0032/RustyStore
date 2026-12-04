@@ -108,11 +108,19 @@ pub struct OpsAuthorizer {
     signing_secret: Arc<Vec<u8>>,
     used_nonces: Arc<Mutex<HashMap<String, i64>>>, // permit_id -> expires_epoch_ms
     nonce_ttl: Duration,
+    nonce_store: Option<Arc<metadata::MetadataStore>>,
 }
 
 impl OpsAuthorizer {
     pub fn from_env(
         policy: Arc<OpsPolicy>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::from_env_with_store(policy, None)
+    }
+
+    pub fn from_env_with_store(
+        policy: Arc<OpsPolicy>,
+        nonce_store: Option<Arc<metadata::MetadataStore>>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let secret = std::env::var("OPS_PERMIT_SECRET")
             .ok()
@@ -124,6 +132,7 @@ impl OpsAuthorizer {
             signing_secret: Arc::new(secret),
             used_nonces: Arc::new(Mutex::new(HashMap::new())),
             nonce_ttl: Duration::from_secs(24 * 60 * 60),
+            nonce_store,
         })
     }
 
@@ -132,7 +141,7 @@ impl OpsAuthorizer {
     }
 
     #[allow(clippy::result_large_err)]
-    pub fn verify_and_consume(
+    pub async fn verify_and_consume(
         &self,
         permit: &OpsPermit,
         command_name: &str,
@@ -181,15 +190,44 @@ impl OpsAuthorizer {
         }
 
         self.consume_nonce(&permit.permit_id, permit.expires_epoch_ms, now_epoch_ms)
+            .await
     }
 
     #[allow(clippy::result_large_err)]
-    fn consume_nonce(
+    async fn consume_nonce(
         &self,
         permit_id: &str,
         expires_epoch_ms: i64,
         now_epoch_ms: i64,
     ) -> Result<(), Status> {
+        {
+            let mut guard = self
+                .used_nonces
+                .lock()
+                .map_err(|_| Status::internal("nonce cache poisoned"))?;
+            guard.retain(|_, exp| *exp + self.nonce_ttl.as_millis() as i64 > now_epoch_ms);
+            if guard.contains_key(permit_id) {
+                return Err(Status::permission_denied("permit replay detected"));
+            }
+        }
+
+        if let Some(store) = &self.nonce_store {
+            let permit_uuid = Uuid::parse_str(permit_id)
+                .map_err(|_| Status::invalid_argument("permit_id must be a UUID"))?;
+            let expires_at =
+                chrono::DateTime::<chrono::Utc>::from_timestamp_millis(expires_epoch_ms)
+                    .ok_or_else(|| {
+                        Status::invalid_argument("permit.expires_epoch_ms is invalid")
+                    })?;
+            let consumed = store
+                .consume_ops_permit_nonce(permit_uuid, expires_at)
+                .await
+                .map_err(|e| Status::internal(format!("nonce store error: {e}")))?;
+            if !consumed {
+                return Err(Status::permission_denied("permit replay detected"));
+            }
+        }
+
         let mut guard = self
             .used_nonces
             .lock()
@@ -465,9 +503,10 @@ impl proto::storage::ops_service_server::OpsService for OpsGrpcService {
             }
         };
         let digest = command_digest(command_name, &canonical_cmd);
-        if let Err(e) =
-            self.authorizer
-                .verify_and_consume(permit, command_name, &digest, now_epoch_ms())
+        if let Err(e) = self
+            .authorizer
+            .verify_and_consume(permit, command_name, &digest, now_epoch_ms())
+            .await
         {
             observability::events::ops_permit_rejected(command_name, "permit_rejected");
             return Err(e);
@@ -533,8 +572,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn permit_accepts_valid_nop_and_rejects_replay() {
+    #[tokio::test]
+    async fn permit_accepts_valid_nop_and_rejects_replay() {
         let auth = test_authorizer();
         let cmd = OpsNopCommand {
             reason: "ok".to_string(),
@@ -542,15 +581,17 @@ mod tests {
         let permit = signed_permit(&auth, &cmd);
         let digest = command_digest("nop", &canonical_nop_bytes(&cmd));
         auth.verify_and_consume(&permit, "nop", &digest, now_epoch_ms())
+            .await
             .unwrap();
         let err = auth
             .verify_and_consume(&permit, "nop", &digest, now_epoch_ms())
+            .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }
 
-    #[test]
-    fn permit_rejects_digest_or_policy_mismatch() {
+    #[tokio::test]
+    async fn permit_rejects_digest_or_policy_mismatch() {
         let auth = test_authorizer();
         let cmd = OpsNopCommand {
             reason: "ok".to_string(),
@@ -565,6 +606,7 @@ mod tests {
                 &command_digest("nop", &canonical_nop_bytes(&cmd)),
                 now_epoch_ms(),
             )
+            .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
 
@@ -578,6 +620,7 @@ mod tests {
                 &command_digest("nop", &canonical_nop_bytes(&cmd)),
                 now_epoch_ms(),
             )
+            .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }

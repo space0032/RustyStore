@@ -1093,4 +1093,32 @@ impl MetadataStore {
         tx.commit().await?;
         Ok(true)
     }
+
+    // ---- ops permit nonces (Phase 47 trust boundary) --------------------
+
+    /// Consume a one-time ops permit nonce. Returns `true` if newly consumed,
+    /// `false` if the permit was already consumed/replayed. Expired nonces are
+    /// cleaned opportunistically.
+    pub async fn consume_ops_permit_nonce(
+        &self,
+        permit_id: Uuid,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> sqlx::Result<bool> {
+        sqlx::query("DELETE FROM ops_permit_nonces WHERE expires_at < now() - INTERVAL '1 day'")
+            .execute(&self.pool)
+            .await?;
+
+        let result = sqlx::query(
+            r#"
+            INSERT INTO ops_permit_nonces (permit_id, expires_at, consumed_at)
+            VALUES ($1, $2, now())
+            ON CONFLICT (permit_id) DO NOTHING
+            "#,
+        )
+        .bind(permit_id)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
 }
