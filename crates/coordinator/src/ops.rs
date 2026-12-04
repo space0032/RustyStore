@@ -301,6 +301,12 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     arr
 }
 
+fn cert_digests_allowed(
+    cert_digests: impl IntoIterator<Item = String>,
+    allowed: &HashSet<String>,
+) -> bool {
+    cert_digests.into_iter().any(|d| allowed.contains(&d))
+}
 pub fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -363,11 +369,10 @@ impl OpsGrpcService {
                 "missing client certificate; ops mTLS identity required",
             ));
         }
-        let allowed = certs.iter().any(|cert| {
-            let digest = OpsPolicy::digest_bytes(cert.get_ref());
-            self.allowed_client_cert_digests.contains(&digest)
-        });
-        if !allowed {
+        let digests = certs
+            .iter()
+            .map(|cert| OpsPolicy::digest_bytes(cert.get_ref()));
+        if !cert_digests_allowed(digests, &self.allowed_client_cert_digests) {
             return Err(Status::permission_denied(
                 "client certificate is not authorized for ops control plane",
             ));
@@ -561,4 +566,16 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }
+}
+
+#[test]
+fn cert_digest_allowlist_matches() {
+    let mut allowed = HashSet::new();
+    allowed.insert("abc123".to_string());
+    assert!(cert_digests_allowed(
+        vec!["zzz".to_string(), "abc123".to_string()],
+        &allowed
+    ));
+    assert!(!cert_digests_allowed(vec!["zzz".to_string()], &allowed));
+    assert!(!cert_digests_allowed(Vec::<String>::new(), &allowed));
 }
