@@ -273,6 +273,11 @@ impl ClusterService for FakeCoordinator {
                 healthy: true,
                 available_bytes: 1 << 30,
                 capacity_bytes: 1 << 30,
+                used_bytes: 0,
+                chunk_count: 2,
+                last_seen_epoch_ms: 0,
+                lease_expiry_epoch_ms: 0,
+                version: "test".to_string(),
             }],
         }))
     }

@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS storage_nodes (
   capacity_bytes BIGINT NOT NULL,
   available_bytes BIGINT NOT NULL,
   used_bytes     BIGINT NOT NULL DEFAULT 0,
+  chunk_count    BIGINT NOT NULL DEFAULT 0,
   lease_expiry   TIMESTAMPTZ NOT NULL,
   last_seen      TIMESTAMPTZ NOT NULL DEFAULT now(),
   healthy        BOOLEAN NOT NULL DEFAULT true,
@@ -49,6 +50,9 @@ CREATE TABLE IF NOT EXISTS storage_nodes (
   created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Existing deployments created before chunk counts were reported via heartbeat.
+ALTER TABLE storage_nodes ADD COLUMN IF NOT EXISTS chunk_count BIGINT NOT NULL DEFAULT 0;
 
 -- files (manifest)
 CREATE TABLE IF NOT EXISTS files (

@@ -155,7 +155,12 @@ mod tests {
     async fn test_get_capacity() {
         let (store, _dir) = test_store().await;
         let cap = store.get_capacity().await.expect("capacity should work");
-        let _ = cap;
+        assert!(
+            cap.total_bytes > 0,
+            "filesystem capacity should be reported: {cap:?}"
+        );
+        assert!(cap.available_bytes <= cap.total_bytes, "{cap:?}");
+        assert!(cap.used_bytes <= cap.total_bytes, "{cap:?}");
     }
 
     #[tokio::test]

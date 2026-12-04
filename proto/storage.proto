@@ -32,7 +32,7 @@ message HeartbeatRequest {
   string node_id = 1;
   int64 available_bytes = 2;
   int64 used_bytes = 3;
-  int32 chunk_count = 4;
+  int64 chunk_count = 4;
 }
 
 message HeartbeatResponse {
@@ -271,6 +271,13 @@ message NodeInfo {
   bool healthy = 4;
   int64 available_bytes = 5;
   int64 capacity_bytes = 6;
+  // Observation fields for the autonomous ops plane. Epoch values are Unix
+  // milliseconds; 0 means "not yet reported" (e.g. before the first heartbeat).
+  int64 used_bytes = 7;
+  int64 chunk_count = 8;
+  int64 last_seen_epoch_ms = 9;
+  int64 lease_expiry_epoch_ms = 10;
+  string version = 11;
 }
 
 message ListCoordinatorsRequest {}
@@ -304,4 +311,71 @@ message GetStatsResponse {
   int64 total_files = 5;
   int64 total_chunks = 6;
   int64 under_replicated_chunks = 7;
+}
+
+// ---------------------------------------------------------------------------
+// Autonomous ops control plane (Phase 47 trust boundary)
+// ---------------------------------------------------------------------------
+//
+// OpsService is the only coordinator API that may execute privileged control-
+// plane commands on behalf of the separate ops service. It is intentionally
+// narrow: read-only observation RPCs plus a typed, permit-gated command RPC.
+// Forbidden operations (delete_file/chunk, remove_node, auth/permission/policy
+// mutation, raw SQL, shell, filesystem access) are not represented here.
+
+service OpsService {
+  // Read-only cluster snapshot for the ops observation engine.
+  rpc GetObservationSnapshot(GetObservationSnapshotRequest) returns (GetObservationSnapshotResponse);
+  // Execute a typed command. The coordinator independently validates the
+  // signed one-time permit, policy digest, expiry, and allowlist before
+  // dispatching. Unknown commands are rejected.
+  rpc ExecuteOpsCommand(ExecuteOpsCommandRequest) returns (ExecuteOpsCommandResponse);
+}
+
+message GetObservationSnapshotRequest {}
+
+message GetObservationSnapshotResponse {
+  GetStatsResponse stats = 1;
+  repeated NodeInfo nodes = 2;
+  string policy_digest = 3;
+  string autonomy_level = 4;
+  int64 generated_epoch_ms = 5;
+}
+
+// Signed, one-time permit issued by the ops approval workflow. The coordinator
+// verifies signature, expiry, policy digest, action digest, and nonce reuse.
+// It never trusts a command without a valid permit.
+message OpsPermit {
+  string permit_id = 1;          // UUID, unique nonce; replayed permits are rejected
+  string plan_id = 2;            // UUID of approved plan
+  string issued_by = 3;          // human approver identity
+  int64 issued_epoch_ms = 4;
+  int64 expires_epoch_ms = 5;
+  string policy_digest = 6;      // sha256 hex of coordinator-loaded policy
+  string action_digest = 7;      // sha256 hex of canonical command payload
+  string signature = 8;          // hex(HMAC-SHA256(secret, canonical_permit_bytes))
+  string signature_alg = 9;      // "hmac-sha256" (Phase 47)
+}
+
+message ExecuteOpsCommandRequest {
+  OpsPermit permit = 1;
+  oneof command {
+    OpsNopCommand nop = 2;
+  }
+}
+
+// Explicitly allowed no-op command used to validate the permit/policy path
+// without mutating cluster state. Real mutating commands are added only after
+// their safety review and allowlist/policy entries.
+message OpsNopCommand {
+  string reason = 1;
+}
+
+message ExecuteOpsCommandResponse {
+  bool accepted = 1;
+  bool executed = 2;
+  string permit_id = 3;
+  string command = 4;
+  string detail = 5;
+  string policy_digest = 6;
 }

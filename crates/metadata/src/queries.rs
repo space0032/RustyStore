@@ -273,12 +273,13 @@ impl MetadataStore {
         node_id: Uuid,
         available_bytes: i64,
         used_bytes: i64,
+        chunk_count: i64,
         lease_expiry: chrono::DateTime<chrono::Utc>,
     ) -> sqlx::Result<()> {
         sqlx::query(
             r#"
             UPDATE storage_nodes
-            SET available_bytes=$2, used_bytes=$3, lease_expiry=$4,
+            SET available_bytes=$2, used_bytes=$3, chunk_count=$4, lease_expiry=$5,
                 last_seen=now(), healthy=true, updated_at=now()
             WHERE node_id=$1
             "#,
@@ -286,6 +287,7 @@ impl MetadataStore {
         .bind(node_id)
         .bind(available_bytes)
         .bind(used_bytes)
+        .bind(chunk_count)
         .bind(lease_expiry)
         .execute(&self.pool)
         .await?;
@@ -375,6 +377,47 @@ impl MetadataStore {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    /// Count committed files and their chunks for cluster-level observation.
+    /// In-progress uploads are deliberately excluded: they do not represent
+    /// durable objects and were previously reported as zero by `GetStats`.
+    pub async fn cluster_object_counts(&self) -> sqlx::Result<(i64, i64)> {
+        let row: (i64, i64) = sqlx::query_as(
+            r#"
+            SELECT
+              (SELECT COUNT(*) FROM files WHERE status='committed')::BIGINT,
+              (SELECT COUNT(*) FROM chunks c
+               JOIN files f ON f.file_id = c.file_id
+               WHERE f.status='committed')::BIGINT
+            "#,
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Count chunks whose durable replica count is below their file's
+    /// replication factor. This is the same predicate as
+    /// `under_replicated_chunks()` but avoids materialising every row.
+    pub async fn count_under_replicated_chunks(&self) -> sqlx::Result<i64> {
+        let row: (i64,) = sqlx::query_as(
+            r#"
+            SELECT COUNT(*)::BIGINT
+            FROM chunks c
+            JOIN files f ON c.file_id = f.file_id
+            LEFT JOIN (
+                SELECT chunk_id, COUNT(*) AS durable_count
+                FROM chunk_replicas
+                WHERE durable = true
+                GROUP BY chunk_id
+            ) r ON c.chunk_id = r.chunk_id
+            WHERE COALESCE(r.durable_count, 0) < f.replication_factor
+            "#,
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.0)
     }
 
     /// Atomically claim a pending replication task for `epoch`.
@@ -576,10 +619,14 @@ impl MetadataStore {
         after: Option<(chrono::DateTime<chrono::Utc>, Uuid)>,
         search: Option<&str>,
     ) -> sqlx::Result<Vec<FileRow>> {
-        let search_pattern = search
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("%{}%", s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
+        let search_pattern = search.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+            format!(
+                "%{}%",
+                s.replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_")
+            )
+        });
 
         match (after, search_pattern.as_deref()) {
             (Some((created_at, file_id)), Some(pattern)) => {

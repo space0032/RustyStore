@@ -82,13 +82,66 @@ impl FsChunkStore {
             .map_err(|e| RustyStoreError::Internal(e.to_string()))?
     }
 
-    /// Best-effort disk capacity query.
-    /// Returns zeroes when the platform does not expose capacity info.
-    fn disk_capacity(_path: &Path) -> CapacityInfo {
-        CapacityInfo {
-            total_bytes: 0,
-            available_bytes: 0,
-            used_bytes: 0,
+    /// Best-effort disk capacity query for the chunk volume.
+    ///
+    /// Uses `statvfs` on Unix and `GetDiskFreeSpaceExW` on Windows. Returns
+    /// zeroes only when the platform cannot answer at all; callers treat a
+    /// zero `total_bytes` as "unknown" rather than "full".
+    fn disk_capacity(path: &Path) -> CapacityInfo {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+                return CapacityInfo::default();
+            };
+            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+                return CapacityInfo::default();
+            }
+            let total = (stat.f_blocks as u128 * stat.f_frsize as u128) as u64;
+            let available = (stat.f_bavail as u128 * stat.f_frsize as u128) as u64;
+            let used =
+                (stat.f_blocks.saturating_sub(stat.f_bfree) as u128 * stat.f_frsize as u128) as u64;
+            CapacityInfo {
+                total_bytes: total,
+                available_bytes: available.min(total),
+                used_bytes: used.min(total),
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut available = 0u64;
+            let mut total = 0u64;
+            let mut total_free = 0u64;
+            let ok = unsafe {
+                windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                    wide.as_ptr(),
+                    &mut available,
+                    &mut total,
+                    &mut total_free,
+                )
+            };
+            if ok == 0 {
+                return CapacityInfo::default();
+            }
+            CapacityInfo {
+                total_bytes: total,
+                available_bytes: available.min(total),
+                used_bytes: total.saturating_sub(total_free).min(total),
+            }
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            CapacityInfo::default()
         }
     }
 

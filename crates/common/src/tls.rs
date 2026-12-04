@@ -53,34 +53,52 @@ fn read_pem(key: &'static str, path: &str) -> Result<Vec<u8>, TlsError> {
 /// Setting `GRPC_TLS_CLIENT_CA` additionally requires a valid client
 /// certificate (mutual TLS).
 pub fn server_config_from_env() -> Result<Option<ServerTlsConfig>, TlsError> {
-    let cert_path = non_empty("GRPC_TLS_CERT");
-    let key_path = non_empty("GRPC_TLS_KEY");
+    server_config_from_env_with_vars("GRPC_TLS_CERT", "GRPC_TLS_KEY", "GRPC_TLS_CLIENT_CA")
+}
+
+/// Build server TLS config from explicit env var names. This lets the ops
+/// control plane use a dedicated mTLS identity/CA while the data-plane keeps
+/// its existing GRPC_TLS_* configuration.
+pub fn server_config_from_env_with_vars(
+    cert_key: &'static str,
+    key_key: &'static str,
+    client_ca_key: &'static str,
+) -> Result<Option<ServerTlsConfig>, TlsError> {
+    let cert_path = non_empty(cert_key);
+    let key_path = non_empty(key_key);
 
     let (cert_path, key_path) = match (cert_path, key_path) {
         (None, None) => return Ok(None),
         (Some(cert), Some(key)) => (cert, key),
         (Some(_), None) => {
-            return Err(TlsError::IncompleteIdentity {
-                key: "GRPC_TLS_KEY",
-            });
+            return Err(TlsError::IncompleteIdentity { key: key_key });
         }
         (None, Some(_)) => {
-            return Err(TlsError::IncompleteIdentity {
-                key: "GRPC_TLS_CERT",
-            });
+            return Err(TlsError::IncompleteIdentity { key: cert_key });
         }
     };
 
-    let cert = read_pem("GRPC_TLS_CERT", &cert_path)?;
-    let key = read_pem("GRPC_TLS_KEY", &key_path)?;
+    let cert = read_pem(cert_key, &cert_path)?;
+    let key = read_pem(key_key, &key_path)?;
     let mut config = ServerTlsConfig::new().identity(Identity::from_pem(cert, key));
 
-    if let Some(ca_path) = non_empty("GRPC_TLS_CLIENT_CA") {
-        let ca = read_pem("GRPC_TLS_CLIENT_CA", &ca_path)?;
+    if let Some(ca_path) = non_empty(client_ca_key) {
+        let ca = read_pem(client_ca_key, &ca_path)?;
         config = config.client_ca_root(Certificate::from_pem(ca));
     }
 
     Ok(Some(config))
+}
+
+/// Convenience wrapper for the dedicated ops mTLS identity. Returns Ok(None)
+/// only when no OPS_GRPC_TLS_* variables are set; callers that require ops mTLS
+/// should reject the None case.
+pub fn ops_server_config_from_env() -> Result<Option<ServerTlsConfig>, TlsError> {
+    server_config_from_env_with_vars(
+        "OPS_GRPC_TLS_CERT",
+        "OPS_GRPC_TLS_KEY",
+        "OPS_GRPC_TLS_CLIENT_CA",
+    )
 }
 
 /// Build the client TLS config when `GRPC_TLS_CA` or a client identity is set.

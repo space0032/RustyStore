@@ -359,26 +359,35 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  nodes:
-                    type: array
-                    items:
-                      type: object
-                      properties:
-                        node_id:
-                          type: string
-                          format: uuid
-                        addr:
-                          type: string
-                        grpc_addr:
-                          type: string
-                        healthy:
-                          type: boolean
-                        available_bytes:
-                          type: integer
-                        capacity_bytes:
-                          type: integer
+                type: array
+                items:
+                  type: object
+                  properties:
+                    node_id:
+                      type: string
+                      format: uuid
+                    addr:
+                      type: string
+                    grpc_addr:
+                      type: string
+                    healthy:
+                      type: boolean
+                    available_bytes:
+                      type: integer
+                    capacity_bytes:
+                      type: integer
+                    used_bytes:
+                      type: integer
+                    chunk_count:
+                      type: integer
+                    last_seen_epoch_ms:
+                      type: integer
+                      description: Unix epoch milliseconds; 0 when not reported yet
+                    lease_expiry_epoch_ms:
+                      type: integer
+                      description: Unix epoch milliseconds; 0 when not reported yet
+                    version:
+                      type: string
 
   /api/v1/cluster/stats:
     get:

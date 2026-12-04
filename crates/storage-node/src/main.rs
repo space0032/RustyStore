@@ -192,8 +192,17 @@ async fn heartbeat_stream(
 
     let outbound = async_stream::stream! {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
+        let mut ticks = 0u64;
         loop {
             interval.tick().await;
+            ticks += 1;
+            // Reconcile once a minute; the cached counter is updated on every
+            // store/delete in between.
+            if ticks % 12 == 1 {
+                if let Err(e) = node.refresh_chunk_count().await {
+                    tracing::warn!("chunk count refresh failed: {e}");
+                }
+            }
             let (available_bytes, used_bytes) = match node.capacity().await {
                 Ok(c) => (c.available_bytes as i64, c.used_bytes as i64),
                 Err(_) => (0, 0),
@@ -202,7 +211,7 @@ async fn heartbeat_stream(
                 node_id: node_id_str.clone(),
                 available_bytes,
                 used_bytes,
-                chunk_count: 0,
+                chunk_count: node.chunk_count(),
             };
         }
     };

@@ -106,6 +106,11 @@ pub fn spawn(
             }
             match run_once(&store, config.grace, config.upload_ttl).await {
                 Ok(stats) => {
+                    observability::events::gc_completed(
+                        stats.chunks_deleted,
+                        stats.bytes_deleted,
+                        stats.stale_uploads,
+                    );
                     if stats != GcStats::default() {
                         info!(
                             "orphan GC: deleted {} chunks ({} bytes), reaped {} stale uploads",

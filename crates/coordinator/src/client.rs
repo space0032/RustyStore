@@ -384,6 +384,11 @@ impl CoordinatorClient {
                 healthy: n.healthy,
                 available_bytes: n.available_bytes,
                 capacity_bytes: n.capacity_bytes,
+                used_bytes: n.used_bytes,
+                chunk_count: n.chunk_count,
+                last_seen_epoch_ms: n.last_seen_epoch_ms,
+                lease_expiry_epoch_ms: n.lease_expiry_epoch_ms,
+                version: n.version,
             })
             .collect())
     }

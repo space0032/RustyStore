@@ -53,6 +53,7 @@ mod tests {
             capacity_bytes: 100_000_000_000,
             available_bytes: available,
             used_bytes: 0,
+            chunk_count: 0,
             lease_expiry: Utc::now() + chrono::TimeDelta::try_seconds(3600).unwrap(),
             last_seen: Utc::now(),
             healthy,

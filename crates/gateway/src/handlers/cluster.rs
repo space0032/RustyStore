@@ -17,6 +17,13 @@ pub struct NodeInfoResponse {
     pub healthy: bool,
     pub available_bytes: i64,
     pub capacity_bytes: i64,
+    pub used_bytes: i64,
+    pub chunk_count: i64,
+    /// Unix epoch milliseconds; 0 means not reported yet.
+    pub last_seen_epoch_ms: i64,
+    /// Unix epoch milliseconds; 0 means not reported yet.
+    pub lease_expiry_epoch_ms: i64,
+    pub version: String,
 }
 
 #[derive(Serialize)]
@@ -49,6 +56,11 @@ pub async fn list_nodes(
                 healthy: n.healthy,
                 available_bytes: n.available_bytes,
                 capacity_bytes: n.capacity_bytes,
+                used_bytes: n.used_bytes,
+                chunk_count: n.chunk_count,
+                last_seen_epoch_ms: n.last_seen_epoch_ms,
+                lease_expiry_epoch_ms: n.lease_expiry_epoch_ms,
+                version: n.version,
             })
             .collect(),
     ))

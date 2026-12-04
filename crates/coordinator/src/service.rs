@@ -537,7 +537,8 @@ impl Coordinator {
             let permit = semaphore.clone().acquire_owned().await?;
             join_set.spawn(async move {
                 let _permit = permit;
-                if let Err(e) = Self::execute_recovery_task(
+                let started = Instant::now();
+                let result = Self::execute_recovery_task(
                     &store,
                     task,
                     bandwidth_bytes_per_sec,
@@ -545,9 +546,16 @@ impl Coordinator {
                     leader_id,
                     epoch,
                 )
-                .await
-                {
-                    warn!("recovery task error: {e}");
+                .await;
+                match result {
+                    Ok(()) => {
+                        observability::record_operation("recovery", "success", started.elapsed())
+                    }
+                    Err(e) => {
+                        warn!("recovery task error: {e}");
+                        observability::events::recovery_failed(&e.to_string());
+                        observability::record_operation("recovery", "failure", started.elapsed());
+                    }
                 }
             });
         }
@@ -959,6 +967,7 @@ impl NodeService for CoordinatorService {
                     node_id,
                     hb.available_bytes,
                     hb.used_bytes,
+                    hb.chunk_count,
                     lease_expiry,
                 ).await {
                     yield Err(Status::internal(e.to_string()));
@@ -1345,6 +1354,11 @@ impl ClusterService for CoordinatorService {
                     healthy: n.healthy,
                     available_bytes: n.available_bytes,
                     capacity_bytes: n.capacity_bytes,
+                    used_bytes: n.used_bytes,
+                    chunk_count: n.chunk_count,
+                    last_seen_epoch_ms: n.last_seen.timestamp_millis(),
+                    lease_expiry_epoch_ms: n.lease_expiry.timestamp_millis(),
+                    version: n.version.unwrap_or_default(),
                 })
                 .collect(),
         }))
@@ -1384,15 +1398,25 @@ impl ClusterService for CoordinatorService {
         let total_nodes = nodes.len() as i32;
         let total_capacity: i64 = nodes.iter().map(|n| n.capacity_bytes).sum();
         let total_available: i64 = nodes.iter().map(|n| n.available_bytes).sum();
+        let (total_files, total_chunks) = self
+            .store
+            .cluster_object_counts()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let under_replicated_chunks = self
+            .store
+            .count_under_replicated_chunks()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
 
         Ok(Response::new(GetStatsResponse {
             total_nodes,
             healthy_nodes,
             total_capacity_bytes: total_capacity,
             total_available_bytes: total_available,
-            total_files: 0,
-            total_chunks: 0,
-            under_replicated_chunks: 0,
+            total_files,
+            total_chunks,
+            under_replicated_chunks,
         }))
     }
 

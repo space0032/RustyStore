@@ -419,25 +419,31 @@ async fn list_files_paginates_newest_first_and_hides_uploads() {
 
     // An empty page past the end is not an error.
     let cursor3 = (page3[0].created_at, page3[0].file_id);
-    assert!(store
-        .list_files(2, Some(cursor3), None)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        store
+            .list_files(2, Some(cursor3), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Search filters by filename (case-insensitive substring), still newest-first.
-    let search_page = store.list_files(10, None, Some("file-1")).await.unwrap();
+    let search_page = store.list_files(10, None, Some("F1")).await.unwrap();
     assert_eq!(search_page.len(), 1);
-    assert_eq!(search_page[0].filename, "file-1");
+    assert_eq!(search_page[0].filename, "f1.bin");
 
     let search_none = store.list_files(10, None, Some("no-match")).await.unwrap();
     assert!(search_none.is_empty());
 
     // Search + cursor: only matching rows before cursor are returned.
-    let search_cursor = store.list_files(10, Some(cursor1), Some("file")).await.unwrap();
-    assert_eq!(search_cursor.len(), 2);
-    assert_eq!(search_cursor[0].file_id, file2);
-    assert_eq!(search_cursor[1].file_id, file1);
+    let search_cursor = store
+        .list_files(10, Some(cursor1), Some("f"))
+        .await
+        .unwrap();
+    assert_eq!(search_cursor.len(), 3);
+    assert_eq!(search_cursor[0].file_id, ids[2]);
+    assert_eq!(search_cursor[1].file_id, ids[1]);
+    assert_eq!(search_cursor[2].file_id, ids[0]);
 }
 
 #[tokio::test]

@@ -199,7 +199,16 @@ All `/metrics` endpoints expose Prometheus text format. Gateway metrics cover
 upload/download bytes and failures; coordinator metrics cover active nodes,
 under-replicated chunks, leadership state, reclaimed orphan chunks/bytes, and
 reaped stale uploads; storage nodes report chunks/bytes stored and chunks
-deleted.
+deleted. `rustystore_operation_duration_seconds{operation,outcome}` records
+upload, download, and recovery latency distributions (use `_bucket` series for
+p50/p95/p99 queries).
+
+Structured logs carry stable `event_code` values for machine consumers:
+`auth_failure`, `upload_failed`, `recovery_failed`, and `gc_completed`.
+`/api/v1/cluster/nodes` also reports per-node `used_bytes`, `chunk_count`,
+`last_seen_epoch_ms`, `lease_expiry_epoch_ms`, and `version`, while
+`/api/v1/cluster/stats` reports real committed file/chunk and under-replication
+counts.
 
 Every HTTP request gets an `x-request-id` (incoming or generated). The gateway
 attaches it to outgoing gRPC calls — including calls made from spawned upload

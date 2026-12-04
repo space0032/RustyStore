@@ -14,6 +14,8 @@ pub struct StorageNodeRow {
     pub capacity_bytes: i64,
     pub available_bytes: i64,
     pub used_bytes: i64,
+    /// Number of chunk files reported by the storage node's latest heartbeat.
+    pub chunk_count: i64,
     pub lease_expiry: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
     pub healthy: bool,

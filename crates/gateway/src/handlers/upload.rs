@@ -11,6 +11,7 @@ use axum::http::HeaderMap;
 use axum::response::Json;
 use futures_util::StreamExt;
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::info;
 
 use crate::AppState;
@@ -36,10 +37,16 @@ pub async fn upload_file(
     headers: HeaderMap,
     req: Request<Body>,
 ) -> Result<Json<UploadResponse>, crate::error::GatewayError> {
+    let started = Instant::now();
     match upload_file_inner(state, headers, req).await {
-        Ok(response) => Ok(response),
+        Ok(response) => {
+            observability::record_operation("upload", "success", started.elapsed());
+            Ok(response)
+        }
         Err(e) => {
             observability::UPLOAD_FAILURES.inc();
+            observability::events::upload_failed(&e.to_string());
+            observability::record_operation("upload", "failure", started.elapsed());
             Err(e)
         }
     }

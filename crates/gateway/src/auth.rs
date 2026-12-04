@@ -11,7 +11,6 @@ use axum::{
     response::Response,
 };
 use std::sync::Arc;
-use tracing::warn;
 
 /// Authentication configuration.
 #[derive(Clone, Debug)]
@@ -77,13 +76,13 @@ pub async fn auth_middleware(
             match &config.api_key {
                 Some(expected_key) if token == expected_key => Ok(next.run(request).await),
                 _ => {
-                    warn!("Invalid API key provided");
+                    observability::events::auth_failure("invalid_api_key", path);
                     Err(StatusCode::UNAUTHORIZED)
                 }
             }
         }
         _ => {
-            warn!("Missing or invalid Authorization header");
+            observability::events::auth_failure("missing_or_malformed_header", path);
             Err(StatusCode::UNAUTHORIZED)
         }
     }

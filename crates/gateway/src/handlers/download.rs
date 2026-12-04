@@ -9,6 +9,7 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use futures_util::StreamExt;
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::{info, warn};
 
 use crate::AppState;
@@ -38,10 +39,16 @@ pub async fn download_file(
     let manifest_clone = manifest.clone();
     // Spawned tasks do not inherit task-locals: carry the request id across.
     let request_id = common::request_id::current();
+    let started = Instant::now();
     tokio::spawn(common::request_id::scope_opt(request_id, async move {
-        if let Err(e) = fetch_and_stream_chunks(state_clone, manifest_clone, tx).await {
-            warn!("download stream error: {e}");
-        }
+        let outcome = match fetch_and_stream_chunks(state_clone, manifest_clone, tx).await {
+            Ok(()) => "success",
+            Err(e) => {
+                warn!("download stream error: {e}");
+                "failure"
+            }
+        };
+        observability::record_operation("download", outcome, started.elapsed());
     }));
 
     let body = axum::body::Body::from_stream(

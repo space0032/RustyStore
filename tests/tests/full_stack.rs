@@ -251,7 +251,7 @@ fn spawn_heartbeat(
                         node_id: node_id.to_string(),
                         available_bytes,
                         used_bytes,
-                        chunk_count: 0,
+                        chunk_count: node.chunk_count(),
                     };
                 }
             };
@@ -296,6 +296,42 @@ async fn download(app: &Router, file_id: &str) -> (StatusCode, Vec<u8>) {
     (status, body.to_vec())
 }
 
+async fn get_json(app: &Router, uri: &str) -> (StatusCode, serde_json::Value) {
+    let request = Request::builder()
+        .uri(uri)
+        .body(Body::empty())
+        .expect("json request");
+    let response = app.clone().oneshot(request).await.expect("json response");
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("json body");
+    let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    (status, json)
+}
+
+/// Heartbeats are asynchronous; wait until the coordinator has observed the
+/// chunks written by the upload before asserting on the observation API.
+async fn wait_for_reported_chunk_count(app: &Router, expected_nodes: usize, minimum: i64) {
+    for _ in 0..40 {
+        let (status, json) = get_json(app, "/api/v1/cluster/nodes").await;
+        if status == StatusCode::OK {
+            let ready = json.as_array().is_some_and(|nodes| {
+                nodes.len() == expected_nodes
+                    && nodes.iter().all(|n| {
+                        n["chunk_count"].as_i64().unwrap_or(0) >= minimum
+                            && n["available_bytes"].as_i64().unwrap_or(0) > 0
+                    })
+            });
+            if ready {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("storage nodes did not report chunk counts/capacity");
+}
+
 fn payload(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| ((i as u64 + seed as u64) % 251) as u8)
@@ -325,6 +361,32 @@ async fn full_stack_upload_download_list_delete() {
         4 * 2,
         "every chunk must be stored on both replicas"
     );
+
+    // Observation contract: cluster statistics and per-node heartbeat fields
+    // are real values, not placeholders.
+    let (status, stats) = get_json(&stack.app, "/api/v1/cluster/stats").await;
+    assert_eq!(status, StatusCode::OK, "stats failed: {stats}");
+    assert_eq!(stats["total_files"].as_i64(), Some(1));
+    assert_eq!(stats["total_chunks"].as_i64(), Some(4));
+    assert_eq!(stats["under_replicated_chunks"].as_i64(), Some(0));
+    assert_eq!(
+        stats["total_capacity_bytes"].as_i64(),
+        Some(3 * NODE_CAPACITY)
+    );
+    assert!(stats["total_available_bytes"].as_i64().unwrap_or(0) > 0);
+
+    wait_for_reported_chunk_count(&stack.app, 3, 2).await;
+    let (status, nodes) = get_json(&stack.app, "/api/v1/cluster/nodes").await;
+    assert_eq!(status, StatusCode::OK, "nodes failed: {nodes}");
+    let nodes = nodes.as_array().expect("nodes array");
+    assert_eq!(nodes.len(), 3);
+    for node in nodes {
+        assert!(node["capacity_bytes"].as_i64().unwrap_or(0) > 0);
+        assert!(node["available_bytes"].as_i64().unwrap_or(0) > 0);
+        assert!(node["chunk_count"].as_i64().unwrap_or(0) >= 2);
+        assert!(node["last_seen_epoch_ms"].as_i64().unwrap_or(0) > 0);
+        assert!(!node["version"].as_str().unwrap_or_default().is_empty());
+    }
 
     let list = Request::builder()
         .uri("/api/v1/files?limit=10")

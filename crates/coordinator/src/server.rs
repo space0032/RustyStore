@@ -1,7 +1,7 @@
 //! Coordinator server runner.
 //! Wires the Tonic service + background tasks to a TCP listener.
 
-use crate::Coordinator;
+use crate::{Coordinator, OpsAuthorizer, OpsGrpcService, OpsPolicy};
 use metadata::MetadataStore;
 use proto::NodeServiceServer;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -90,6 +90,7 @@ impl CoordinatorServer {
                 format!("http://{advertise_addr}")
             };
 
+        let ops_store = Arc::clone(&store);
         let coordinator = Coordinator::new(
             store,
             replication_factor,
@@ -103,23 +104,91 @@ impl CoordinatorServer {
         let svc = coordinator.service();
         let cluster_svc = svc.clone();
 
+        // Ops control plane (Phase 47): separate listener + dedicated mTLS identity.
+        // This keeps the trust boundary independent from the data-plane gRPC
+        // server. When OPS_GRPC_ADDR is not set, the ops service is not exposed.
+        let ops_handle = spawn_ops_server(ops_store).await?;
+
         let mut builder = tonic::transport::Server::builder();
         if let Some(tls) = common::tls::server_config_from_env()? {
             builder = builder.tls_config(tls)?;
         }
-        builder
+        let serve_result = builder
             .add_service(cluster_svc.into_server())
             .add_service(NodeServiceServer::new(svc))
             .serve_with_incoming_shutdown(
                 tokio_stream::wrappers::TcpListenerStream::new(listener),
                 shutdown,
             )
-            .await?;
+            .await;
+
+        if let Some(handle) = ops_handle {
+            handle.abort();
+            match handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!("ops gRPC server exited: {e}"),
+                Err(e) if e.is_cancelled() => {}
+                Err(e) => tracing::warn!("ops gRPC server task failed: {e}"),
+            }
+        }
 
         // Background tasks run as long as the Coordinator is alive.
         // The `Coordinator` struct holds the JoinHandles; dropping it
         // matches the process lifetime.
         drop(coordinator);
-        Ok(())
+        serve_result.map_err(|e| e.into())
     }
+}
+async fn spawn_ops_server(
+    store: Arc<MetadataStore>,
+) -> Result<
+    Option<tokio::task::JoinHandle<Result<(), tonic::transport::Error>>>,
+    Box<dyn std::error::Error>,
+> {
+    let Some(addr_raw) = std::env::var("OPS_GRPC_ADDR")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    else {
+        tracing::info!("OPS_GRPC_ADDR not set; ops control-plane gRPC is disabled");
+        return Ok(None);
+    };
+
+    let addr: SocketAddr = addr_raw.parse()?;
+    let tls = match common::tls::ops_server_config_from_env()? {
+        Some(cfg) => cfg,
+        None => {
+            return Err(
+                "OPS_GRPC_ADDR is set but OPS_GRPC_TLS_CERT/KEY/CLIENT_CA are not fully configured; refusing to expose ops service without dedicated mTLS"
+                    .into(),
+            );
+        }
+    };
+    if std::env::var("OPS_GRPC_TLS_CLIENT_CA")
+        .ok()
+        .map(|v| v.trim().is_empty())
+        .unwrap_or(true)
+    {
+        return Err("OPS_GRPC_TLS_CLIENT_CA is required for ops mTLS".into());
+    }
+
+    let policy = Arc::new(OpsPolicy::from_env().map_err(|e| e.to_string())?);
+    let authorizer =
+        Arc::new(OpsAuthorizer::from_env(Arc::clone(&policy)).map_err(|e| e.to_string())?);
+    let svc = OpsGrpcService::new(store, authorizer);
+
+    tracing::info!(
+        "ops control-plane listening on {addr} (autonomy={}, policy_digest={})",
+        policy.autonomy_level,
+        policy.digest_hex
+    );
+
+    let handle = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .tls_config(tls)?
+            .add_service(svc.into_server())
+            .serve(addr)
+            .await
+    });
+    Ok(Some(handle))
 }

@@ -4,7 +4,7 @@
 
 ```mermaid
 flowchart TD
-    Client[Client / curl] -->|HTTP multipart / GET| GW[Gateway / Axum]
+    Client[Client / curl] -->|HTTP raw octet-stream / GET| GW[Gateway / Axum]
     GW -->|gRPC| C[Coordinator]
     C -->|SQL| DB[(PostgreSQL metadata)]
     GW -->|gRPC streaming| SN1[Storage Node 1]
@@ -33,7 +33,7 @@ sequenceDiagram
     participant SN2 as Storage Node 2
     participant SN3 as Storage Node 3
 
-    CL->>GW: POST /api/v1/files (multipart stream)
+    CL->>GW: POST /api/v1/files (raw octet-stream + x-filename)
     GW->>CRD: CreateUploadSession(size, chunk_size, rf)
     CRD-->>GW: upload_id, chunk_plan[] {chunk_id, node_ids[]}
     loop for each chunk
@@ -48,7 +48,7 @@ sequenceDiagram
     GW->>CRD: CompleteUpload(upload_id, manifest)
     CRD->>DB: INSERT file, chunks, replicas (txn, status=committed)
     CRD-->>GW: file_id
-    GW-->>CL: 201 {file_id}
+    GW-->>CL: 200 {file_id, upload_id, ...}
 ```
 
 ## Download workflow
@@ -84,8 +84,8 @@ sequenceDiagram
     CRD->>DB: INSERT storage_nodes (lease_expiry)
     CRD-->>SN: node_id, lease_ttl_ms
     loop every lease_ttl/2
-        SN->>CRD: Heartbeat(node_id, disk_space)
-        CRD->>DB: UPDATE lease_expiry, last_seen
+        SN->>CRD: Heartbeat(node_id, capacity, chunk_count)
+        CRD->>DB: UPDATE lease_expiry, last_seen, capacity, chunk_count
         CRD-->>SN: Ack(healthy)
     end
     alt lease expires
@@ -135,3 +135,24 @@ flowchart TD
     COPY --> VERIFY
     VERIFY --> RF
 ```
+
+## Observation substrate (Phase 46)
+
+The autonomous ops plane consumes read-only signals and never enters the data
+path:
+
+- Filesystem capacity is queried from the chunk volume (`statvfs` on Unix,
+  `GetDiskFreeSpaceExW` on Windows) instead of returning zeros.
+- Heartbeats report a cached, periodically reconciled `chunk_count`; the
+  coordinator persists it and exposes it through `NodeInfo` and
+  `/api/v1/cluster/nodes`.
+- `/api/v1/cluster/stats` reports real committed file/chunk and
+  under-replication counts from PostgreSQL.
+- `rustystore_operation_duration_seconds{operation,outcome}` provides latency
+  histograms for upload, download, and replication recovery.
+- Structured logs carry stable `event_code` values: `auth_failure`,
+  `upload_failed`, `recovery_failed`, and `gc_completed`.
+- `migrations/ops/schema.sql` defines agent-owned state tables separately from
+  cluster metadata. The coordinator never applies or writes this schema.
+
+See `PHASE-46.md` for the full Phase 46 design and verification notes.

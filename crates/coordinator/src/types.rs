@@ -44,6 +44,13 @@ pub struct NodeInfoEntry {
     pub healthy: bool,
     pub available_bytes: i64,
     pub capacity_bytes: i64,
+    pub used_bytes: i64,
+    pub chunk_count: i64,
+    /// Unix epoch milliseconds; 0 means not reported yet.
+    pub last_seen_epoch_ms: i64,
+    /// Unix epoch milliseconds; 0 means not reported yet.
+    pub lease_expiry_epoch_ms: i64,
+    pub version: String,
 }
 
 /// Cluster stats.

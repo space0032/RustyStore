@@ -2,11 +2,93 @@
 //!
 //! Initializes a JSON-formatted tracing subscriber (filtered by RUST_LOG) and
 //! exposes Prometheus counters/gauges for upload/download bytes, failures,
-//! node health, and replication stats.
+//! node health, and replication stats. The operation duration histogram is the
+//! basis for p50/p95/p99 latency signals used by the ops observation engine.
+//!
+//! `events` defines the stable event codes emitted as structured tracing
+//! fields. They are part of the ops observation contract: consumers may rely
+//! on them, so renaming one is a breaking change.
 
 use once_cell::sync::Lazy;
-use prometheus::{Encoder, IntCounter, IntGauge, Registry, TextEncoder};
+use prometheus::{
+    Encoder, HistogramOpts, HistogramVec, IntCounter, IntGauge, Registry, TextEncoder,
+};
+use std::time::Duration;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+/// Stable, machine-readable event codes for the autonomous ops plane.
+pub mod events {
+    /// Gateway rejected a request because authentication failed.
+    pub const AUTH_FAILURE: &str = "auth_failure";
+    /// A gateway upload did not complete.
+    pub const UPLOAD_FAILED: &str = "upload_failed";
+    /// A coordinator recovery task failed.
+    pub const RECOVERY_FAILED: &str = "recovery_failed";
+    /// A coordinator orphan-GC pass completed (successfully or with deletions).
+    pub const GC_COMPLETED: &str = "gc_completed";
+
+    /// Emit an authentication failure with a stable reason code.
+    pub fn auth_failure(reason: &str, path: &str) {
+        tracing::warn!(
+            event_code = AUTH_FAILURE,
+            reason = reason,
+            path = path,
+            "authentication rejected"
+        );
+    }
+
+    /// Emit an upload failure. The detail must not contain secrets or payload
+    /// bytes; request ids and file ids are acceptable.
+    pub fn upload_failed(detail: &str) {
+        tracing::warn!(event_code = UPLOAD_FAILED, detail = detail, "upload failed");
+    }
+
+    /// Emit a recovery task failure.
+    pub fn recovery_failed(detail: &str) {
+        tracing::warn!(
+            event_code = RECOVERY_FAILED,
+            detail = detail,
+            "replication recovery task failed"
+        );
+    }
+
+    /// Emit a completed GC pass. Zero deletions are still a useful liveness
+    /// signal for the ops engine.
+    pub fn gc_completed(chunks_deleted: u64, bytes_deleted: u64, stale_uploads: u64) {
+        tracing::info!(
+            event_code = GC_COMPLETED,
+            chunks_deleted = chunks_deleted,
+            bytes_deleted = bytes_deleted,
+            stale_uploads = stale_uploads,
+            "orphan GC pass completed"
+        );
+    }
+}
+
+/// Duration of a named operation, labelled by outcome (`success`/`failure`).
+/// Prometheus histograms expose `_bucket`, `_sum`, and `_count` series, which
+/// is enough to compute p50/p95/p99 without recording raw latency samples.
+pub static OPERATION_DURATION: Lazy<HistogramVec> = Lazy::new(|| {
+    HistogramVec::new(
+        HistogramOpts::new(
+            "rustystore_operation_duration_seconds",
+            "Duration of named RustyStore operations in seconds",
+        )
+        .buckets(vec![
+            0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+        ]),
+        &["operation", "outcome"],
+    )
+    .unwrap()
+});
+
+/// Record one operation duration. `operation` should be a stable, low-cardinality
+/// name such as `upload`, `download`, or `recovery`.
+pub fn record_operation(operation: &str, outcome: &str, duration: Duration) {
+    OPERATION_DURATION
+        .with_label_values(&[operation, outcome])
+        .observe(duration.as_secs_f64());
+}
 
 pub static REGISTRY: Lazy<Registry> = Lazy::new(Registry::new);
 
@@ -125,6 +207,7 @@ pub fn register_metrics() -> Result<(), Box<dyn std::error::Error>> {
     register(ORPHAN_CHUNKS_DELETED.clone())?;
     register(ORPHAN_BYTES_DELETED.clone())?;
     register(STALE_UPLOADS_REAPED.clone())?;
+    register(OPERATION_DURATION.clone())?;
     Ok(())
 }
 
@@ -191,5 +274,37 @@ mod tests {
             text.contains("rustystore_stale_uploads_reaped_total"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn operation_duration_histogram_is_exposed() {
+        register_metrics().unwrap();
+        record_operation("upload", "success", Duration::from_millis(25));
+        record_operation("download", "failure", Duration::from_millis(250));
+
+        let text = prometheus_metrics();
+        assert!(
+            text.contains("rustystore_operation_duration_seconds_bucket"),
+            "{text}"
+        );
+        assert!(text.contains("operation=\"upload\""), "{text}");
+        assert!(text.contains("outcome=\"failure\""), "{text}");
+    }
+
+    #[test]
+    fn event_codes_are_stable_and_distinct() {
+        let codes = [
+            events::AUTH_FAILURE,
+            events::UPLOAD_FAILED,
+            events::RECOVERY_FAILED,
+            events::GC_COMPLETED,
+        ];
+        assert_eq!(codes.len(), 4);
+        let mut unique = std::collections::BTreeSet::new();
+        for code in codes {
+            assert!(unique.insert(code), "duplicate event code {code}");
+            assert!(!code.starts_with("rustystore_"));
+            assert!(code.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+        }
     }
 }
