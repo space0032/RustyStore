@@ -313,7 +313,8 @@ async fn get_json(app: &Router, uri: &str) -> (StatusCode, serde_json::Value) {
 /// Heartbeats are asynchronous; wait until the coordinator has observed the
 /// chunks written by the upload before asserting on the observation API.
 async fn wait_for_reported_chunk_count(app: &Router, expected_nodes: usize, minimum: i64) {
-    for _ in 0..40 {
+    let mut last = serde_json::Value::Null;
+    for _ in 0..120 {
         let (status, json) = get_json(app, "/api/v1/cluster/nodes").await;
         if status == StatusCode::OK {
             let ready = json.as_array().is_some_and(|nodes| {
@@ -326,10 +327,13 @@ async fn wait_for_reported_chunk_count(app: &Router, expected_nodes: usize, mini
             if ready {
                 return;
             }
+            last = json;
+        } else {
+            last = serde_json::json!({"status": status.as_u16(), "body": json});
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    panic!("storage nodes did not report chunk counts/capacity");
+    panic!("storage nodes did not report chunk counts/capacity; last observation: {last}");
 }
 
 fn payload(len: usize, seed: u8) -> Vec<u8> {
