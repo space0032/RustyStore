@@ -56,13 +56,23 @@ impl OpsAuthorizer {
             .map(|v| v.into_bytes())
             .filter(|v| !v.is_empty())
             .unwrap_or_default();
-        Ok(Self {
+        Ok(Self::with_secret(policy, secret, nonce_store))
+    }
+
+    /// Construct an authorizer with an explicit secret. Intended for tests and
+    /// controlled bootstrap; production should prefer `from_env_with_store`.
+    pub fn with_secret(
+        policy: Arc<OpsPolicy>,
+        secret: impl Into<Vec<u8>>,
+        nonce_store: Option<Arc<metadata::MetadataStore>>,
+    ) -> Self {
+        Self {
             policy,
-            signing_secret: Arc::new(secret),
+            signing_secret: Arc::new(secret.into()),
             used_nonces: Arc::new(Mutex::new(HashMap::new())),
             nonce_ttl: Duration::from_secs(24 * 60 * 60),
             nonce_store,
-        })
+        }
     }
 
     pub fn policy(&self) -> &OpsPolicy {
@@ -340,7 +350,7 @@ impl OpsGrpcService {
         }
         let digests = certs
             .iter()
-            .map(|cert| common::ops_policy::sha256_hex(cert.get_ref()));
+            .flat_map(|cert| common::ops_policy::cert_fingerprint_candidates(cert.get_ref()));
         if !cert_digests_allowed(digests, &self.allowed_client_cert_digests) {
             observability::events::ops_permit_rejected("unknown", "unauthorized_peer_cert");
             return Err(Status::permission_denied(

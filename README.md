@@ -91,9 +91,9 @@ Service binaries:
 
 | Binary | Default listen | Key environment variables |
 |---|---|---|
-| `coordinator` | `0.0.0.0:50051` | `DATABASE_URL`, `COORDINATOR_ADDR`, `COORDINATOR_ADVERTISE_ADDR`, `COORDINATOR_HTTP_ADDR`, `REPLICATION_FACTOR`, `CHUNK_SIZE_BYTES`, `ORPHAN_GC_INTERVAL_SECS`, `ORPHAN_GRACE_SECS`, `UPLOAD_SESSION_TTL_SECS`, `RECOVERY_BANDWIDTH_BYTES_PER_SEC`, `RECOVERY_AGGREGATE_BYTES_PER_SEC`, `RECOVERY_PRIORITY_AGING_SECS`, `GRPC_TLS_*` |
-| `storage-node` | `0.0.0.0:50051` | `COORDINATOR_ADDR`, `NODE_ADDR`, `ADVERTISED_ADDR`, `STORAGE_PATH`, `NODE_CAPACITY_BYTES`, `STORAGE_NODE_HTTP_ADDR`, `GRPC_TLS_*` |
-| `gateway` | `0.0.0.0:8080` | `GATEWAY_ADDR`, `COORDINATOR_ADDR`, `COORDINATOR_ADDRS`, `API_KEY`, `REQUIRE_AUTH`, `RATE_LIMIT_RPS`, `RATE_LIMIT_BURST`, `MAX_UPLOAD_BYTES`, `GRPC_TLS_*` |
+| `coordinator` | `0.0.0.0:50051` | `DATABASE_URL`, `COORDINATOR_ADDR`, `COORDINATOR_ADVERTISE_ADDR`, `COORDINATOR_HTTP_ADDR`, `REPLICATION_FACTOR`, `CHUNK_SIZE_BYTES`, `ORPHAN_GC_INTERVAL_SECS`, `ORPHAN_GRACE_SECS`, `UPLOAD_SESSION_TTL_SECS`, `RECOVERY_BANDWIDTH_BYTES_PER_SEC`, `RECOVERY_AGGREGATE_BYTES_PER_SEC`, `RECOVERY_PRIORITY_AGING_SECS`, `GRPC_TLS_*`, `OPS_GRPC_*`, `OPS_PERMIT_SECRET`, `OPS_POLICY_PATH`, `OPS_AUTONOMY_LEVEL` |
+| `storage-node` | `0.0.0.0:50051` | `COORDINATOR_ADDR`, `NODE_ADDR`, `ADVERTISED_ADDR`, `STORAGE_PATH`, `NODE_CAPACITY_BYTES`, `STORAGE_NODE_HTTP_ADDR`, `GRPC_TLS_*`, `OPS_GRPC_*`, `OPS_PERMIT_SECRET`, `OPS_POLICY_PATH`, `OPS_AUTONOMY_LEVEL` |
+| `gateway` | `0.0.0.0:8080` | `GATEWAY_ADDR`, `COORDINATOR_ADDR`, `COORDINATOR_ADDRS`, `API_KEY`, `REQUIRE_AUTH`, `RATE_LIMIT_RPS`, `RATE_LIMIT_BURST`, `MAX_UPLOAD_BYTES`, `GRPC_TLS_*`, `OPS_GRPC_*`, `OPS_PERMIT_SECRET`, `OPS_POLICY_PATH`, `OPS_AUTONOMY_LEVEL` |
 
 Configuration is validated at startup: an unparsable value or an out-of-range
 number (for example `REPLICATION_FACTOR=0` or `MAX_UPLOAD_BYTES=10MB`) exits
@@ -188,6 +188,45 @@ docker compose -f docker-compose.yml -f docker-compose.tls.yml up --build
 HTTP health and metrics ports stay plaintext for probes; terminate client TLS at
 a reverse proxy in production. Certificates are loaded at startup, so rotate
 them with a rolling restart.
+### Ops control plane (Phase 47)
+
+The coordinator exposes a separate OpsService gRPC endpoint only when
+OPS_GRPC_ADDR is set. This endpoint is disabled by default and is not part of
+the data path.
+
+Required when OPS_GRPC_ADDR is set:
+
+- OPS_GRPC_TLS_CERT, OPS_GRPC_TLS_KEY, OPS_GRPC_TLS_CLIENT_CA - dedicated
+  mTLS identity for the ops listener (separate from GRPC_TLS_*).
+- OPS_GRPC_ALLOWED_CLIENT_CERT_SHA256 - comma/space/semicolon-separated SHA-256
+  fingerprints of allowed ops client certificates. The coordinator accepts a
+  fingerprint of the peer certificate DER bytes as exposed by tonic/rustls, and
+  also accepts the DER-content hash when a PEM certificate is provided.
+- OPS_PERMIT_SECRET - HMAC-SHA256 secret used to verify one-time command
+  permits.
+
+Policy/config:
+
+- OPS_POLICY_PATH - read-only JSON policy artifact. If unset, the coordinator
+  loads a built-in Level 1 policy allowing only 
+op.
+- OPS_AUTONOMY_LEVEL - optional assertion; if set it must match the loaded
+  policy's utonomy_level (the policy artifact is the source of truth).
+
+Safety boundary:
+
+- GetObservationSnapshot is read-only.
+- ExecuteOpsCommand accepts only explicitly allowlisted commands. Phase 47
+  implements 
+op only; no mutation commands are representable.
+- Permits are signed (HMAC-SHA256), time-limited, single-use, and bound to the
+  canonical command digest and policy digest.
+- Nonces are checked in-memory and durably in coordinator metadata
+  (ops_permit_nonces) to prevent replay across restarts.
+- The ops listener shuts down gracefully on the shared coordinator shutdown
+  signal.
+
+See PHASE-47.md for details and verification.
 
 ### Observability
 

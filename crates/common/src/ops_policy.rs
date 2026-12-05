@@ -235,6 +235,76 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Fingerprint a certificate for ops mTLS identity pinning.
+///
+/// Tonic/rustls exposes peer certificates as DER bytes (`Certificate::get_ref()`).
+/// Operators commonly hash a PEM file. To make pinning predictable, we return
+/// the SHA-256 of DER contents when PEM is provided; otherwise we hash the raw
+/// bytes. Callers comparing against configured pins should accept both this
+/// value and [`sha256_hex`] of the raw bytes.
+pub fn cert_fingerprint(bytes: &[u8]) -> String {
+    sha256_hex(&pem_to_der(bytes).unwrap_or_else(|| bytes.to_vec()))
+}
+
+/// Candidate fingerprints for a peer certificate. Includes raw-byte hash and
+/// DER-content hash so operators can pin using either the PEM file hash or the
+/// DER certificate hash.
+pub fn cert_fingerprint_candidates(bytes: &[u8]) -> Vec<String> {
+    let raw = sha256_hex(bytes);
+    let der = cert_fingerprint(bytes);
+    if der == raw {
+        vec![raw]
+    } else {
+        vec![raw, der]
+    }
+}
+
+/// Extract DER bytes from a PEM certificate. Returns `None` when the input is
+/// not a PEM certificate.
+pub fn pem_to_der(bytes: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let begin = "-----BEGIN CERTIFICATE-----";
+    let end = "-----END CERTIFICATE-----";
+    let start = text.find(begin)? + begin.len();
+    let stop = text[start..].find(end)? + start;
+    let b64: String = text[start..stop]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    decode_base64(&b64)
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in bytes {
+        if b == b'=' {
+            break;
+        }
+        let v = val(b)? as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+            buf &= (1u32 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

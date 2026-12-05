@@ -156,3 +156,26 @@ path:
   cluster metadata. The coordinator never applies or writes this schema.
 
 See `PHASE-46.md` for the full Phase 46 design and verification notes.
+
+## Ops control-plane trust boundary (Phase 47)
+
+The coordinator can expose a separate OpsService gRPC endpoint (OPS_GRPC_ADDR)
+for the future autonomous ops service. It is disabled by default and is not on the
+data path.
+
+Trust model:
+
+- Ops listener requires dedicated mTLS (OPS_GRPC_TLS_CERT/KEY/CLIENT_CA) and an
+  explicit client-certificate SHA-256 allowlist (OPS_GRPC_ALLOWED_CLIENT_CERT_SHA256).
+- ExecuteOpsCommand accepts only signed, one-time permits bound to policy digest,
+  command name, and canonical command digest (HMAC-SHA256).
+- Coordinator verifies permits locally and checks durable nonce storage
+  (ops_permit_nonces) to reject replay across restarts.
+- Policy is a versioned canonical JSON artifact (common::ops_policy); unknown
+  schema versions/fields, forbidden commands, and unimplemented commands fail closed.
+- Phase 47 command surface is 
+op only. No mutation commands are representable.
+- Ops server uses the shared coordinator shutdown watch channel for graceful stop.
+
+Stable audit/event codes: ops_permit_rejected, ops_command_executed.
+See PHASE-47.md.

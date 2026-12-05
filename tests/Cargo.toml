@@ -12,7 +12,7 @@ storage-engine = { path = "../crates/storage-engine" }
 storage-node = { path = "../crates/storage-node" }
 gateway = { path = "../crates/gateway" }
 proto = { path = "../crates/proto" }
-tonic = "0.11"
+tonic = { version = "0.11", features = ["tls"] }
 sha2 = "0.10"
 chrono = "0.4"
 hex = "0.4"
